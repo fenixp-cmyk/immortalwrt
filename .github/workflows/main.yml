@@ -1,0 +1,154 @@
+name: Build ImmortalWrt for CLX S20L
+
+on:
+  workflow_dispatch:
+    inputs:
+      config_base64:
+        description: '可选：粘贴本地 diffconfig / .config 的 Base64 字符串（留空则自动匹配 CLX S20L 默认配置）'
+        required: false
+        type: string
+        default: ''
+      enable_tmate:
+        description: '编译失败或卡住时是否启动 tmate SSH 调试（默认 false）'
+        required: false
+        type: boolean
+        default: false
+      clean_build:
+        description: '是否清理旧编译缓存执行全新构建（默认 false）'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  REPO_URL: https://github.com/fenixp-cmyk/immortalwrt.git
+  REPO_BRANCH: master
+  DEVICE_KEYWORD: clx_s20l
+  WORK_DIR: immortalwrt
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    name: Build CLX S20L (ImmortalWrt master)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+
+      - name: Maximize disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /etc/apt/sources.list.d/* /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache cmake cpio curl device-tree-compiler fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gperf haveged help2man intltool libc6-dev-i386 \
+            libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool lrzsz mktemp msmtp ninja-build p7zip p7zip-full patch \
+            pkgconf python3 python3-pip python3-pyelftools python3-setuptools qemu-utils \
+            rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip \
+            vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Clean build directory if requested
+        if: inputs.clean_build
+        run: rm -rf "${{ env.WORK_DIR }}"
+
+      - name: Clone ImmortalWrt source
+        run: |
+          if [ ! -d "${{ env.WORK_DIR }}/.git" ]; then
+            git clone --depth 1 -b "${{ env.REPO_BRANCH }}" "${{ env.REPO_URL }}" "${{ env.WORK_DIR }}"
+          else
+            git -C "${{ env.WORK_DIR }}" fetch --depth 1 origin "${{ env.REPO_BRANCH }}"
+            git -C "${{ env.WORK_DIR }}" reset --hard "origin/${{ env.REPO_BRANCH }}"
+          fi
+
+      - name: Cache ccache and feeds/dl
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.WORK_DIR }}/dl
+            ${{ env.WORK_DIR }}/staging_dir/host
+            ~/.ccache
+          key: immortalwrt-clx-s20l-master-${{ hashFiles('.github/workflows/build-clx-s20l.yml', 'diy-part1.sh', 'diy-part2.sh', 'clx-s20l.config') }}-${{ inputs.clean_build }}
+          restore-keys: |
+            immortalwrt-clx-s20l-master-
+
+      - name: Run diy-part1.sh (before feeds update)
+        working-directory: ${{ env.WORK_DIR }}
+        run: |
+          if [ -f ../diy-part1.sh ]; then
+            chmod +x ../diy-part1.sh
+            ../diy-part1.sh
+          fi
+
+      - name: Update and install feeds
+        working-directory: ${{ env.WORK_DIR }}
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Run diy-part2.sh (after feeds install)
+        working-directory: ${{ env.WORK_DIR }}
+        run: |
+          if [ -f ../diy-part2.sh ]; then
+            chmod +x ../diy-part2.sh
+            ../diy-part2.sh
+          fi
+
+      - name: Prepare .config for CLX S20L
+        working-directory: ${{ env.WORK_DIR }}
+        run: |
+          if [ -n "${{ inputs.config_base64 }}" ]; then
+            echo "${{ inputs.config_base64 }}" | base64 -d > .config
+          elif [ -f ../clx-s20l.config ]; then
+            cp ../clx-s20l.config .config
+          else
+            # 若无预设 config，尝试从 target/linux/mediatek 中检索 CLX S20L 相关板级定义
+            MATCHED_DTS=$(grep -rilE "clx[_-]?s20l" target/linux/mediatek/ 2>/dev/null | head -n 1 || true)
+            echo "Detected DTS/Config match: ${MATCHED_DTS:-none}"
+            {
+              echo "CONFIG_TARGET_mediatek=y"
+              echo "CONFIG_TARGET_mediatek_filogic=y"
+              echo "CONFIG_TARGET_MULTI_PROFILE=y"
+              echo "CONFIG_TARGET_ALL_PROFILES=n"
+              echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
+              if [ -n "$MATCHED_DTS" ]; then
+                DEV_ID=$(basename "$MATCHED_DTS" .dts | tr '-' '_')
+                echo "CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_${DEV_ID}=y"
+              else
+                echo "CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_clx_s20l=y"
+              fi
+            } > .config
+          fi
+          make defconfig
+
+      - name: Download package sources and compile firmware
+        working-directory: ${{ env.WORK_DIR }}
+        run: |
+          make download -j$(nproc)
+          find dl -size -1024c -exec rm -f {} \;
+          echo "Starting compilation with $(nproc) cores..."
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Debug via tmate if enabled
+        if: failure() && inputs.enable_tmate
+        uses: mxschmitt/action-tmate@v3
+        with:
+          limit-access-to-actor: true
+
+      - name: Organize firmware artifacts
+        working-directory: ${{ env.WORK_DIR }}
+        run: |
+          mkdir -p ../firmware_output
+          find bin/targets/ -type f \( -name "*.bin" -o -name "*.img*" -o -name "*.tar*" -o -name "*.manifest" -o -name "*sha256sums*" \) -exec cp -f {} ../firmware_output/ \;
+          ls -lh ../firmware_output/
+
+      - name: Upload firmware to GitHub Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-clx-s20l-master-${{ github.run_number }}
+          path: firmware_output/*
+          if-no-files-found: error
